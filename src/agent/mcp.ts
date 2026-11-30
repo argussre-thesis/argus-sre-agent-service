@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { tool } from "langchain";
 import pkg from "../../package.json" with { type: "json" };
 import { log } from "../log.ts";
@@ -27,7 +27,27 @@ export function reason(err: unknown): string {
   return `${(err as Error).message}${cause?.message ? `: ${cause.message}` : ""}`;
 }
 
-const resultText = (result: CallToolResult) => capped(result.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n"));
+// A cap, so a server that always sends a nextCursor can't stall the run.
+const MAX_TOOL_PAGES = 20;
+
+async function listAllTools(client: Client) {
+  const tools: Tool[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+    const listed = await client.listTools(cursor ? { cursor } : undefined, { timeout: TIMEOUT_MS });
+    tools.push(...listed.tools);
+    cursor = listed.nextCursor;
+    if (!cursor) break;
+  }
+  return { tools, more: Boolean(cursor) };
+}
+
+const resultText = (result: CallToolResult) =>
+  capped(
+    result.content
+      .flatMap((c) => (c.type === "text" ? [c.text] : c.type === "resource" && "text" in c.resource ? [c.resource.text] : []))
+      .join("\n"),
+  );
 
 async function openClient(url: URL, headers: Record<string, string>, fetchFn?: FetchLike): Promise<Client> {
   const client = new Client({ name: "argus-agent-service", version: pkg.version });
@@ -67,7 +87,7 @@ export async function connectGateway(gatewayUrl: string, token: string, tenantId
   let listed;
   try {
     // Get tools from one cluster only
-    listed = await (await client(clusters[0]!)).listTools(undefined, { timeout: TIMEOUT_MS });
+    listed = await listAllTools(await client(clusters[0]!));
   } catch (err) {
     await close();
     throw new Error(`cannot reach the gateway: ${reason(err)}`);
@@ -112,7 +132,7 @@ async function connectMcpServer(mcpServer: McpServer, fetchFn: FetchLike) {
   const headers = "headers" in mcpServer ? mcpServer.headers : { authorization: `Bearer ${mcpServer.token}` };
   const client = await openClient(new URL(url), headers, fetchFn);
   try {
-    const { tools: listed, nextCursor } = await client.listTools(undefined, { timeout: TIMEOUT_MS });
+    const { tools: listed, more } = await listAllTools(client);
     const seen = new Set<string>();
     const usable = listed.filter((t) => {
       const name = `${server}_${t.name}`;
@@ -142,7 +162,7 @@ async function connectMcpServer(mcpServer: McpServer, fetchFn: FetchLike) {
 
     const problems = [
       ...(usable.length < listed.length ? [`${listed.length - usable.length} of its tools have names that can't be used`] : []),
-      ...(nextCursor ? ["it has more tools than were read"] : []),
+      ...(more ? [`it has more than ${MAX_TOOL_PAGES} pages of tools, only those were read`] : []),
     ];
     return { client, tools, problems };
   } catch (err) {

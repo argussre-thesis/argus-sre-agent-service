@@ -201,6 +201,21 @@ test("an MCP server's tools get its name as a prefix, are not strict, and use it
   for (const r of gw.requests) assert.equal(r.authorization, "Bearer prod-grafana-token");
 });
 
+test("a file returned as a resource reaches the model as its text; a binary one is left out", async (t) => {
+  const gw = await mcpServers(t);
+  const { tools, close } = await connectMcpServers([server("github", gw.url)], fetch);
+  t.after(close);
+
+  gw.answer({
+    content: [
+      { type: "text", text: "successfully downloaded text file" },
+      { type: "resource", resource: { uri: "repo://o/r/README.md", mimeType: "text/markdown", text: "# Title" } },
+      { type: "resource", resource: { uri: "repo://o/r/logo.png", mimeType: "image/png", blob: "iVBORw0KGgo=" } },
+    ],
+  });
+  assert.equal(await tools[0]!.invoke(demo), "successfully downloaded text file\n# Title");
+});
+
 test("an MCP server with headers sends exactly those on every request, with no Bearer token", async (t) => {
   const gw = await mcpServers(t);
   const headers = { "api-key": "secret-key", authorization: "Token secret-token" };
@@ -278,13 +293,15 @@ test("a failure's reason is cut short, since it comes from the server and reache
   assert.equal(failed[0]!.reason.length, 300);
 });
 
-// Answers tools/list itself, so a test can give any list. The rest goes to the fake server.
+// Answers tools/list itself, one page per cursor, so a test can give any list. The rest goes to the fake server.
 const listing =
-  (tools: object[], nextCursor?: string): FetchLike =>
+  (...pages: object[][]): FetchLike =>
   async (url, init) => {
     const body = init?.method === "POST" ? JSON.parse(String(init.body)) : undefined;
     if (body?.method !== "tools/list") return fetch(url, init);
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools, nextCursor } });
+    const page = Number(body.params?.cursor ?? 0);
+    const nextCursor = page + 1 < pages.length ? String(page + 1) : undefined;
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: pages[page], nextCursor } });
   };
 const listedTool = (name: string) => ({ name, inputSchema: { type: "object" } });
 
@@ -298,12 +315,21 @@ test("a tool with an unusable name is left out and counted, and the rest of the 
   assert.deepEqual(failed, [{ name: "grafana", reason: "4 of its tools have names that can't be used" }]);
 });
 
-test("a server with more pages of tools keeps the first and says so", async (t) => {
+test("a server with several pages of tools gives all of them", async (t) => {
   const gw = await mcpServers(t);
-  const { tools, failed, close } = await connectMcpServers([server("grafana", gw.url)], listing([listedTool("ok")], "page-2"));
+  const { tools, failed, close } = await connectMcpServers([server("grafana", gw.url)], listing([listedTool("a")], [listedTool("b")], [listedTool("c")]));
   t.after(close);
-  assert.deepEqual(tools.map((tool) => tool.name), ["grafana_ok"]);
-  assert.deepEqual(failed, [{ name: "grafana", reason: "it has more tools than were read" }]);
+  assert.deepEqual(tools.map((tool) => tool.name), ["grafana_a", "grafana_b", "grafana_c"]);
+  assert.deepEqual(failed, []);
+});
+
+test("a server with more than 20 pages of tools keeps the first 20 and says so", async (t) => {
+  const gw = await mcpServers(t);
+  const pages = Array.from({ length: 21 }, (_, i) => [listedTool(`t${i}`)]);
+  const { tools, failed, close } = await connectMcpServers([server("grafana", gw.url)], listing(...pages));
+  t.after(close);
+  assert.equal(tools.length, 20);
+  assert.deepEqual(failed, [{ name: "grafana", reason: "it has more than 20 pages of tools, only those were read" }]);
 });
 
 test("a run gets the gateway's tools and the servers' tools, and each call reaches its own", async (t) => {
